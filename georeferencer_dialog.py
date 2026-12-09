@@ -8,16 +8,18 @@ from qgis.PyQt.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QSplitter, QWidget,
     QPushButton, QToolButton, QLabel, QFileDialog, QTableWidget,
     QTableWidgetItem, QComboBox, QMessageBox, QLineEdit,
-    QAbstractItemView, QCheckBox, QGroupBox, QFormLayout, QApplication,
-    QInputDialog,
+    QCheckBox, QGroupBox, QFormLayout, QApplication, QInputDialog,
 )
 
 from qgis.gui import QgsProjectionSelectionWidget
 from qgis.core import (
-    QgsCoordinateReferenceSystem, QgsRasterLayer, QgsProject,
+    QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsCsException, QgsPointXY,
+    QgsRasterLayer, QgsProject,
 )
 
 from .image_canvas import PointPickCanvas
+from .map_marker import GcpMapMarker
+from .map_pick_tool import MapPickTool
 from . import qt_compat as C
 
 try:
@@ -81,6 +83,15 @@ class GeoreferencerDialog(QDialog):
         # on success this existing layer is replaced instead of adding a duplicate
         self.source_layer_id = None
         self.source_layer_name = None
+        # state of an in-progress "Pick Coordinates from Map" (dialog hidden,
+        # map tool active on the main QGIS canvas)
+        self._map_tool = None
+        self._previous_map_tool = None
+        self._pick_row = None
+        # numbered markers on the main QGIS map for points that have map
+        # coordinates; hidden once georeferencing has finished
+        self._map_markers = []
+        self._show_map_markers = True
 
         self._build_ui()
         self._connect_signals()
@@ -143,7 +154,14 @@ class GeoreferencerDialog(QDialog):
         right_layout.addWidget(self.table, 1)
 
         row_btns = QHBoxLayout()
+        self.btn_pick_from_map = QPushButton("Pick Coordinates from Map")
+        self.btn_pick_from_map.setToolTip(
+            "Select a point in the table, then click its location on the QGIS map.\n"
+            "The clicked coordinates are converted to the Target CRS."
+        )
+        self.btn_pick_from_map.setEnabled(self.iface is not None)
         self.btn_delete_point = QPushButton("Delete Selected Point")
+        row_btns.addWidget(self.btn_pick_from_map)
         row_btns.addWidget(self.btn_delete_point)
         right_layout.addLayout(row_btns)
 
@@ -202,6 +220,11 @@ class GeoreferencerDialog(QDialog):
         self.btn_fit.clicked.connect(self.canvas.fit_to_view)
         self.canvas.pointAdded.connect(self.on_point_added)
         self.btn_delete_point.clicked.connect(self.delete_selected_point)
+        self.btn_pick_from_map.clicked.connect(self.pick_from_map)
+        # keep the map markers in step with the target CRS and the project CRS
+        self.crs_selector.crsChanged.connect(self._refresh_map_markers)
+        if self.iface is not None:
+            self.iface.mapCanvas().destinationCrsChanged.connect(self._refresh_map_markers)
         self.table.itemChanged.connect(self.on_table_item_changed)
         self.table.itemSelectionChanged.connect(self.on_table_selection_changed)
         self.btn_browse_output.clicked.connect(self.browse_output)
@@ -372,6 +395,8 @@ class GeoreferencerDialog(QDialog):
         self.points = []
         self.table.setRowCount(0)
         self.canvas.clear_markers()
+        self._show_map_markers = True
+        self._clear_map_markers()
 
         preview_dir = tempfile.mkdtemp(prefix="georef_preview_")
         self.preview_path = os.path.join(preview_dir, "preview.png")
@@ -482,6 +507,8 @@ class GeoreferencerDialog(QDialog):
             self.points[row]["my"] = self._parse_float(item.text())
         elif col == 5:
             self.points[row]["enabled"] = (item.checkState() == C.CHECK_CHECKED)
+        if col in (3, 4, 5):
+            self._refresh_map_markers()
 
     @staticmethod
     def _parse_float(text):
@@ -508,6 +535,7 @@ class GeoreferencerDialog(QDialog):
             del self.points[row]
             self.table.removeRow(row)
         self._renumber()
+        self._refresh_map_markers()
 
     def _renumber(self):
         self.canvas.clear_markers()
@@ -518,6 +546,197 @@ class GeoreferencerDialog(QDialog):
                 i, pt["px"] / self.preview_scale, pt["py"] / self.preview_scale, label=i + 1
             )
         self.table.blockSignals(False)
+
+    # ================================================ Pick from the map ====
+    @property
+    def picking(self):
+        """True while the dialog is hidden waiting for a click on the map."""
+        return self._map_tool is not None
+
+    def _row_for_map_pick(self):
+        """The selected row, else the first enabled row still missing coordinates."""
+        selected = self.table.selectionModel().selectedRows()
+        if selected:
+            return selected[0].row()
+        return self._next_row_missing_coords(-1)
+
+    def _next_row_missing_coords(self, after_row):
+        """First enabled row after `after_row` (wrapping around) that still has
+        no complete map coordinate, or None."""
+        count = len(self.points)
+        for step in range(1, count + 1):
+            row = (after_row + step) % count
+            pt = self.points[row]
+            if pt["enabled"] and (pt["mx"] is None or pt["my"] is None):
+                return row
+        return None
+
+    def pick_from_map(self):
+        if self.iface is None or self.picking:
+            return
+        if not self.points:
+            QMessageBox.information(
+                self, "Info",
+                "Add a point on the raster first (Add Point), then pick its "
+                "coordinates from the map."
+            )
+            return
+        row = self._row_for_map_pick()
+        if row is None:
+            QMessageBox.information(
+                self, "Info",
+                "Every enabled point already has coordinates. Select a point in "
+                "the table to pick its coordinates again."
+            )
+            return
+        if not self.crs_selector.crs().isValid():
+            QMessageBox.warning(self, "Warning", "Select a valid target CRS first.")
+            return
+
+        canvas = self.iface.mapCanvas()
+        self._pick_row = row
+        self._previous_map_tool = canvas.mapTool()
+        self._map_tool = MapPickTool(canvas)
+        self._map_tool.picked.connect(self._on_map_point_picked)
+        self._map_tool.cancelled.connect(self.cancel_map_pick)
+        # also fires when the user simply switches to another QGIS tool
+        self._map_tool.deactivated.connect(self._on_map_tool_deactivated)
+        canvas.setMapTool(self._map_tool)
+
+        self.iface.messageBar().pushInfo(
+            "Raster Georeferencer",
+            "Click the location of point %d on the map (right-click or Esc to cancel)." % (row + 1)
+        )
+        self.hide()
+
+    def _on_map_point_picked(self, point):
+        row = self._pick_row
+        target_crs = self.crs_selector.crs()
+        canvas = self.iface.mapCanvas()
+        try:
+            source_crs = canvas.mapSettings().destinationCrs()
+            if source_crs.isValid() and source_crs != target_crs:
+                transform = QgsCoordinateTransform(
+                    source_crs, target_crs, QgsProject.instance().transformContext()
+                )
+                point = transform.transform(point)
+        except Exception as exc:
+            traceback.print_exc()
+            self._end_map_pick(restore_tool=True)
+            QMessageBox.critical(
+                self, "Error",
+                "Could not convert the clicked location to the target CRS:\n%s" % exc
+            )
+            return
+
+        self._show_map_markers = True
+        self._set_map_coords(row, point.x(), point.y(), target_crs)
+        self._end_map_pick(restore_tool=True)
+
+        # convenience: move on to the next point that still needs coordinates
+        next_row = self._next_row_missing_coords(row)
+        if next_row is not None:
+            self.table.selectRow(next_row)
+        else:
+            self.table.selectRow(row)
+
+    def _set_map_coords(self, row, x, y, crs):
+        decimals = "%.8f" if crs.isGeographic() else "%.3f"
+        # itemChanged keeps self.points in sync (see on_table_item_changed)
+        self.table.item(row, 3).setText(decimals % x)
+        self.table.item(row, 4).setText(decimals % y)
+
+    def cancel_map_pick(self):
+        """Aborts a pending pick and brings the dialog back."""
+        if self.picking:
+            self._end_map_pick(restore_tool=True)
+
+    def _on_map_tool_deactivated(self):
+        # The user chose another QGIS tool while we were waiting: treat it as
+        # a cancel, but do not fight their choice by re-activating the old tool.
+        if self.picking:
+            self._end_map_pick(restore_tool=False)
+
+    def _end_map_pick(self, restore_tool):
+        tool, previous = self._map_tool, self._previous_map_tool
+        # clear state first so the deactivated() signal below sees "not picking"
+        self._map_tool = None
+        self._previous_map_tool = None
+        self._pick_row = None
+
+        if tool is not None and self.iface is not None:
+            try:
+                tool.deactivated.disconnect(self._on_map_tool_deactivated)
+            except (TypeError, RuntimeError):
+                pass
+            canvas = self.iface.mapCanvas()
+            if restore_tool:
+                if previous is not None:
+                    canvas.setMapTool(previous)
+                else:
+                    canvas.unsetMapTool(tool)
+            tool.deleteLater()  # tools are parented to the canvas; don't pile them up
+
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def closeEvent(self, event):
+        # never leave our map tool or markers behind on the main canvas
+        if self.picking:
+            self._end_map_pick(restore_tool=True)
+        self._show_map_markers = False
+        self._clear_map_markers()
+        super().closeEvent(event)
+
+    # ============================================ Markers on the map ====
+    def _clear_map_markers(self):
+        markers, self._map_markers = self._map_markers, []
+        if not markers or self.iface is None:
+            return
+        try:
+            scene = self.iface.mapCanvas().scene()
+            for marker in markers:
+                scene.removeItem(marker)
+        except RuntimeError:
+            pass  # canvas already gone (QGIS shutting down)
+
+    def _refresh_map_markers(self, *_args):
+        """Rebuilds the numbered markers on the main map: one for every
+        enabled point that has complete map coordinates (read from the table
+        in the Target CRS and shown in the map canvas CRS)."""
+        self._clear_map_markers()
+        if self.iface is None or not self._show_map_markers:
+            return
+        canvas = self.iface.mapCanvas()
+        target_crs = self.crs_selector.crs()
+        canvas_crs = canvas.mapSettings().destinationCrs()
+        if not target_crs.isValid() or not canvas_crs.isValid():
+            return
+        transform = None
+        if target_crs != canvas_crs:
+            transform = QgsCoordinateTransform(
+                target_crs, canvas_crs, QgsProject.instance().transformContext()
+            )
+        for row, pt in enumerate(self.points):
+            if not pt["enabled"] or pt["mx"] is None or pt["my"] is None:
+                continue
+            location = self._to_canvas_point(pt["mx"], pt["my"], transform)
+            if location is not None:
+                self._map_markers.append(GcpMapMarker(canvas, location, row + 1))
+
+    @staticmethod
+    def _to_canvas_point(x, y, transform):
+        """The point converted with `transform` (None = already in the canvas
+        CRS), or None when it cannot be converted, e.g. when it lies outside
+        the valid area of the CRS; such a point simply gets no marker."""
+        location = QgsPointXY(x, y)
+        if transform is None:
+            return location
+        try:
+            return transform.transform(location)
+        except QgsCsException:
+            return None
 
     # ========================================================= Output ====
     def browse_output(self):
@@ -594,6 +813,10 @@ class GeoreferencerDialog(QDialog):
 
         self.btn_run.setEnabled(True)
         self.lbl_status.setText("Done: %s" % output_path)
+        # georeferencing is complete: the control points no longer need to
+        # stay on the map (picking or loading a new raster shows them again)
+        self._show_map_markers = False
+        self._clear_map_markers()
 
         if self.source_layer_id is not None and self.iface is not None:
             self._replace_source_layer(output_path)
@@ -640,6 +863,22 @@ class GeoreferencerDialog(QDialog):
         self.source_layer_name = None
         self._update_add_to_map_ui()
 
+    @staticmethod
+    def _needs_alpha_band(ds):
+        """Whether the warped output needs an extra alpha band so that the
+        empty areas around the bent image become transparent.
+
+        Not needed (GDAL already marks the empty areas as transparent) when
+        the source has an alpha band of its own, or declares a nodata value.
+        Skipped for CMYK sources, whose four bands must stay C/M/Y/K."""
+        band = ds.GetRasterBand(1)
+        has_nodata = band.GetNoDataValue() is not None
+        has_alpha = any(
+            ds.GetRasterBand(i + 1).GetColorInterpretation() == GCI_ALPHA
+            for i in range(ds.RasterCount)
+        )
+        return not (has_nodata or has_alpha or GeoreferencerDialog._is_cmyk(ds))
+
     def _do_warp(self, points, dst_wkt, transform_key, resample_key, output_path):
         gcps = [gdal.GCP(p["mx"], p["my"], 0, p["px"], p["py"]) for p in points]
 
@@ -664,6 +903,7 @@ class GeoreferencerDialog(QDialog):
         tmp_vrt = os.path.join(tempfile.mkdtemp(prefix="georef_vrt_"), "with_gcps.vrt")
         translate_opts = gdal.TranslateOptions(format="VRT", GCPs=gcps, outputSRS=dst_wkt)
         gdal.Translate(tmp_vrt, src_ds, options=translate_opts)
+        add_alpha = self._needs_alpha_band(src_ds)
         src_ds = None
 
         warp_kwargs = dict(
@@ -671,6 +911,12 @@ class GeoreferencerDialog(QDialog):
             resampleAlg=resample_key,
             multithread=True,
         )
+        if add_alpha:
+            # Warping bends/rotates the image, so the output rectangle has
+            # empty corners. Without this they come out as opaque black (or
+            # as an arbitrary palette colour); an alpha band makes them
+            # transparent.
+            warp_kwargs["dstAlpha"] = True
         if transform_key == "tps":
             warp_kwargs["tps"] = True
         else:

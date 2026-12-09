@@ -35,6 +35,10 @@ MOUSE_MIDDLE = _enum(Qt.MouseButton, "MiddleButton", Qt, "MiddleButton")
 
 # --- Keyboard ---
 KEY_DELETE = _enum(Qt.Key, "Key_Delete", Qt, "Key_Delete")
+KEY_ESCAPE = _enum(Qt.Key, "Key_Escape", Qt, "Key_Escape")
+
+# --- Qt.WidgetAttribute ---
+WA_DELETE_ON_CLOSE = _enum(Qt.WidgetAttribute, "WA_DeleteOnClose", Qt, "WA_DeleteOnClose")
 
 # --- CheckState ---
 CHECK_UNCHECKED = _enum(Qt.CheckState, "Unchecked", Qt, "Unchecked")
@@ -52,9 +56,13 @@ ASPECT_KEEP = _enum(Qt.AspectRatioMode, "KeepAspectRatio", Qt, "KeepAspectRatio"
 CURSOR_CROSS = _enum(Qt.CursorShape, "CrossCursor", Qt, "CrossCursor")
 CURSOR_WAIT = _enum(Qt.CursorShape, "WaitCursor", Qt, "WaitCursor")
 CURSOR_CLOSED_HAND = _enum(Qt.CursorShape, "ClosedHandCursor", Qt, "ClosedHandCursor")
+CURSOR_SIZE_ALL = _enum(Qt.CursorShape, "SizeAllCursor", Qt, "SizeAllCursor")
 
 # --- Orientation ---
 ORIENT_HORIZONTAL = _enum(Qt.Orientation, "Horizontal", Qt, "Horizontal")
+
+# --- Qt.ScrollBarPolicy ---
+SCROLLBAR_ALWAYS_ON = _enum(Qt.ScrollBarPolicy, "ScrollBarAlwaysOn", Qt, "ScrollBarAlwaysOn")
 
 # --- QGraphicsView.DragMode ---
 DRAG_NONE = _enum(QGraphicsView.DragMode, "NoDrag", QGraphicsView, "NoDrag")

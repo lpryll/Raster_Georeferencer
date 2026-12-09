@@ -35,6 +35,14 @@ compatible with both QGIS 3 (Qt5/PyQt5) and QGIS 4 (Qt6/PyQt6).
 3. For each row, fill in **X (Map)** and **Y (Map)** with that point's
    known real-world coordinate (decimal separator can be a dot or a
    comma).
+   Alternatively, select the row and click **Pick Coordinates from
+   Map**: the window hides, you click the point's location on the QGIS
+   map, and the position is converted to the Target CRS and filled in
+   (right-click / Esc cancels; project snapping is honoured). Set the
+   Target CRS before picking.
+   Every enabled point that has coordinates stays marked on the QGIS map
+   (numbered like the table) until georeferencing has completed or the
+   window is closed.
 4. Uncheck **Enabled** to exclude a point without deleting it, or
    select it in the table and click **Delete Selected Point** to
    remove it entirely.
@@ -46,6 +54,9 @@ compatible with both QGIS 3 (Qt5/PyQt5) and QGIS 4 (Qt6/PyQt6).
    to QGIS as a layer automatically.
 
 ## Notes
+- Areas of the output rectangle that the (bent/rotated) image does not cover are
+  transparent rather than black: the plugin adds an alpha band unless the source
+  already has an alpha band or a nodata value (CMYK sources are left unchanged).
 - Minimum point count per transformation type: Linear=3, Poly2=6,
   Poly3=10, TPS=3 (more points generally give a better result).
 - Paletted/indexed TIFFs (very common for scanned topographic maps,
